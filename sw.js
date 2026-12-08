@@ -1,123 +1,113 @@
-/* ═══════════════════════════════════════════════════════════════════
- * Casino Tracker — Service Worker
- * ═══════════════════════════════════════════════════════════════════
- * Strategy:
- *  - App shell (HTML/manifest/icons): cache-first with background revalidation.
- *  - Navigation requests: network-first, fallback to cached index.html (offline).
- *  - Cross-origin (Dexie CDN): cache-first (immutable versioned URL).
- *  - Bump CACHE_VERSION on every release so old assets are evicted.
- * ═══════════════════════════════════════════════════════════════════ */
-
-const CACHE_VERSION = 'v5';
-const CACHE_NAME    = `casino-tracker-${CACHE_VERSION}`;
-
-/* Pre-cache the full app shell on install. Paths are relative so the SW
-   works whether deployed at root or under a subpath (GitHub Pages). */
-const PRECACHE_URLS = [
-  './',
-  './index.html',
-  './manifest.json',
-  './favicon-16.png',
-  './favicon-32.png',
-  './favicon.ico',
-  './apple-touch-icon-120.png',
-  './apple-touch-icon-152.png',
-  './apple-touch-icon-167.png',
-  './apple-touch-icon-180.png',
-  './icon-192.png',
-  './icon-512.png',
-  './icon-192-maskable.png',
-  './icon-512-maskable.png',
-  /* External — Dexie. Versioned & immutable, safe to cache long-term. */
-  'https://cdnjs.cloudflare.com/ajax/libs/dexie/3.2.7/dexie.min.js',
+// Service worker :
+//  - fichiers de l'app (same-origin) : réseau d'abord, le cache ne sert qu'hors ligne ;
+//  - CDN versionnés (cdnjs, jsDelivr, unpkg, Google Fonts, SDK Firebase sur gstatic) : cache d'abord ;
+//  - API Firebase et authentification Google : jamais interceptées.
+// VERSION sert seulement à nettoyer les anciens caches : plus besoin de l'incrémenter pour qu'une mise à jour arrive.
+const VERSION = 'v6';
+const PREFIX = 'casino-tracker-';
+const CACHE = PREFIX + VERSION;
+const CDN_CACHE = PREFIX + 'cdn-' + VERSION;
+const PRECACHE = [
+  './', './index.html', './manifest.json',
+  './favicon-16.png', './favicon-32.png', './apple-touch-icon-180.png',
+  './icon-192.png', './icon-512.png', './icon-192-maskable.png', './icon-512-maskable.png'
 ];
 
-/* ─── INSTALL: pre-cache app shell ─────────────────────────────────── */
-self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => {
-      /* addAll is atomic — if any URL fails, the whole install fails.
-         Use individual adds to be tolerant of one-off network hiccups. */
-      return Promise.all(
-        PRECACHE_URLS.map((url) =>
-          cache.add(new Request(url, { cache: 'reload' })).catch((err) => {
-            console.warn('[SW] precache failed for', url, err);
-          })
-        )
-      );
-    })
-  );
-  /* Don't auto-activate — let the page decide via SKIP_WAITING message. */
-});
+// Requêtes que le SW ne doit JAMAIS intercepter : base temps réel, authentification.
+const BYPASS = [
+  /firebasedatabase\.app/,
+  /firebaseio\.com/,
+  /identitytoolkit/,
+  /securetoken/,
+  /accounts\.google\.com/,
+  /apis\.google\.com/,
+  /firebaseapp\.com/,
+  /googleapis\.com\/.*token/
+];
 
-/* ─── ACTIVATE: purge old cache versions ───────────────────────────── */
-self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(
-        keys
-          .filter((k) => k.startsWith('casino-tracker-') && k !== CACHE_NAME)
-          .map((k) => caches.delete(k))
-      )
-    ).then(() => self.clients.claim())
-  );
-});
+// CDN dont les URL sont versionnées : le contenu d'une URL ne change pas, on peut servir le cache d'abord.
+const CDN = /^https:\/\/(cdnjs\.cloudflare\.com|cdn\.jsdelivr\.net|unpkg\.com|fonts\.googleapis\.com|fonts\.gstatic\.com|www\.gstatic\.com\/firebasejs)\//;
+const estCDN = url => CDN.test(url) && !BYPASS.some(rx => rx.test(url));
 
-/* ─── MESSAGE: allow page to force-activate a waiting worker ───────── */
-self.addEventListener('message', (event) => {
-  if (event.data === 'SKIP_WAITING' || event.data?.type === 'SKIP_WAITING') {
-    self.skipWaiting();
+// Délai max par requête CDN pendant l'installation : un CDN qui ne répond pas ne bloque pas l'installation.
+const DELAI_CDN = 8000;
+const avecDelai = opts => (AbortSignal.timeout ? { ...opts, signal: AbortSignal.timeout(DELAI_CDN) } : opts);
+
+// Met une ressource CDN en cache : CORS d'abord (utilisable par <script>, <link> et les polices),
+// sinon réponse opaque. Pour une feuille Google Fonts, met aussi en cache les fichiers de police.
+async function cacherCDN(c, url) {
+  let r = await fetch(url, avecDelai({ mode: 'cors' })).catch(err => err);
+  if (r instanceof Error) {
+    if (r.name === 'TimeoutError' || r.name === 'AbortError') return; // CDN muet : inutile de réessayer
+    r = null; // refus CORS : on retente en no-cors
   }
+  if (!r || !r.ok) r = await fetch(url, avecDelai({ mode: 'no-cors' }));
+  if (!r.ok && r.type !== 'opaque') return;
+  if (r.ok && url.startsWith('https://fonts.googleapis.com/')) {
+    const css = await r.clone().text();
+    const polices = [...css.matchAll(/url\((https:\/\/fonts\.gstatic\.com\/[^)]+)\)/g)].map(m => m[1]);
+    await Promise.allSettled(polices.map(p => cacherCDN(c, p)));
+  }
+  await c.put(url, r);
+}
+
+self.addEventListener('install', e => {
+  e.waitUntil((async () => {
+    const c = await caches.open(CACHE);
+    await Promise.allSettled(PRECACHE.map(u => c.add(u)));
+    // Les <script>/<link> CDN du premier chargement partent avant que le SW contrôle la page :
+    // on les relève dans index.html pour que l'app marche hors ligne dès la première visite.
+    try {
+      const html = await (await fetch('./index.html', { cache: 'no-cache' })).text();
+      const urls = [...new Set([...html.matchAll(/["'`](https:\/\/[^"'`\s]+)["'`]/g)]
+        .map(m => m[1].replace(/&amp;/g, '&')).filter(estCDN))];
+      const cdn = await caches.open(CDN_CACHE);
+      await Promise.allSettled(urls.map(u => cdn.match(u, { ignoreVary: true }).then(hit => hit || cacherCDN(cdn, u))));
+    } catch (err) { /* hors ligne à l'installation : les CDN seront mis en cache au fil de l'eau */ }
+    await self.skipWaiting();
+  })());
 });
 
-/* ─── FETCH: route requests by type ────────────────────────────────── */
-self.addEventListener('fetch', (event) => {
-  const req = event.request;
+self.addEventListener('activate', e => {
+  e.waitUntil((async () => {
+    const keys = await caches.keys();
+    // Toutes les PWA partagent l'origine app-weynii.github.io (donc le même Cache Storage) :
+    // on ne purge que les anciens caches de CETTE app, jamais ceux des autres.
+    await Promise.all(keys.filter(k => k.startsWith(PREFIX) && k !== CACHE && k !== CDN_CACHE).map(k => caches.delete(k)));
+    await self.clients.claim();
+  })());
+});
 
-  /* Only handle GET — let POST/PUT/etc. pass through untouched. */
+// La page peut demander l'activation immédiate d'un SW en attente.
+self.addEventListener('message', e => {
+  if (e.data === 'SKIP_WAITING' || (e.data && e.data.type === 'SKIP_WAITING')) self.skipWaiting();
+});
+
+self.addEventListener('fetch', e => {
+  const req = e.request;
   if (req.method !== 'GET') return;
+  if (BYPASS.some(rx => rx.test(req.url))) return; // Firebase / Google Auth : jamais intercepté
 
-  const url = new URL(req.url);
-
-  /* Navigation (HTML page loads): network-first → cached index → offline. */
-  if (req.mode === 'navigate') {
-    event.respondWith(
-      fetch(req)
-        .then((res) => {
-          /* Update cached copy in the background. */
-          const copy = res.clone();
-          caches.open(CACHE_NAME).then((c) => c.put(req, copy));
-          return res;
-        })
-        .catch(() =>
-          caches.match(req).then((cached) => cached || caches.match('./index.html'))
-        )
-    );
+  if (estCDN(req.url)) {
+    // CDN versionné : cache d'abord, réseau sinon (et mise en cache au passage).
+    e.respondWith((async () => {
+      const cdn = await caches.open(CDN_CACHE);
+      const hit = await cdn.match(req, { ignoreVary: true });
+      if (hit) return hit;
+      const r = await fetch(req);
+      if (r.ok || r.type === 'opaque') cdn.put(req, r.clone());
+      return r;
+    })());
     return;
   }
 
-  /* Same-origin assets + Dexie CDN: cache-first with background refresh. */
-  const isSameOrigin = url.origin === self.location.origin;
-  const isDexie      = url.href.startsWith('https://cdnjs.cloudflare.com/ajax/libs/dexie/');
-
-  if (isSameOrigin || isDexie) {
-    event.respondWith(
-      caches.match(req).then((cached) => {
-        const network = fetch(req)
-          .then((res) => {
-            /* Only cache valid responses (skip opaque errors, partials). */
-            if (res && res.status === 200 && (res.type === 'basic' || res.type === 'cors')) {
-              const copy = res.clone();
-              caches.open(CACHE_NAME).then((c) => c.put(req, copy));
-            }
-            return res;
-          })
-          .catch(() => cached); /* offline → return cached if any */
-        return cached || network;
-      })
-    );
-    return;
-  }
-
-  /* Anything else (third-party APIs, etc.): straight to network. */
+  if (new URL(req.url).origin !== self.location.origin) return; // autres domaines (API…) : réseau direct
+  const nav = req.mode === 'navigate';
+  // cache: 'no-cache' revalide auprès du serveur (sinon GitHub Pages laisse le navigateur garder ~10 min).
+  // Une requête navigate ne peut pas être recréée avec des options : on passe par son URL.
+  const net = nav ? fetch(req.url, { cache: 'no-cache' }) : fetch(req, { cache: 'no-cache' });
+  e.respondWith(net.then(r => {
+    if (r.ok) { const copy = r.clone(); caches.open(CACHE).then(c => c.put(nav ? './index.html' : req, copy)); }
+    return r;
+  }).catch(() => caches.match(nav ? './index.html' : req)));
 });
